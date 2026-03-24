@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LLM 有多自信？ | 词元概率 + 困惑度(PPL)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        background: 'hsl(var(--background))',
+                        foreground: 'hsl(var(--foreground))',
+                        muted: 'hsl(var(--muted))',
+                        'muted-foreground': 'hsl(var(--muted-foreground))',
+                        border: 'hsl(var(--border))',
+                        primary: 'hsl(var(--primary))',
+                        'primary-foreground': 'hsl(var(--primary-foreground))',
+                    },
+                },
+            },
+        }
+    </script>
+    <style>
+        :root {
+            --background: 0 0% 100%;
+            --foreground: 0 0% 10%;
+            --muted: 0 0% 98%;
+            --muted-foreground: 0 0% 45%;
+            --border: 0 0% 90%;
+            --primary: 0 0% 0%;
+            --primary-foreground: 0 0% 100%;
+        }
+        
+        .dark {
+            --background: 0 0% 5%;
+            --foreground: 0 0% 98%;
+            --muted: 0 0% 10%;
+            --muted-foreground: 0 0% 65%;
+            --border: 0 0% 20%;
+            --primary: 0 0% 100%;
+            --primary-foreground: 0 0% 0%;
+        }
+        
+        ::-webkit-scrollbar {
+            width: 6px;
+        }
+        
+        ::-webkit-scrollbar-track {
+            background: hsl(var(--muted));
+            border-radius: 3px;
+        }
+        
+        ::-webkit-scrollbar-thumb {
+            background: hsl(var(--muted-foreground) / 0.4);
+            border-radius: 3px;
+        }
+        
+        ::-webkit-scrollbar-thumb:hover {
+            background: hsl(var(--muted-foreground) / 0.6);
+        }
+        
+        .token {
+            position: relative;
+            display: inline-block;
+            padding: 0.125rem 0.25rem;
+            margin: 0.125rem;
+            border-radius: 0.125rem;
+            transition: all 0.2s;
+            cursor: help;
+        }
+        
+        .token:hover {
+            background-color: hsl(var(--border) / 0.5);
+        }
+        
+        .tooltip {
+            position: fixed;
+            z-index: 50;
+            max-width: 280px;
+            border-radius: 0.375rem;
+            background-color: hsl(var(--foreground));
+            color: hsl(var(--background));
+            padding: 0.75rem;
+            font-size: 0.75rem;
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+            opacity: 0;
+            transition: opacity 0.2s;
+            pointer-events: none;
+            border: 1px solid hsl(var(--border));
+        }
+        
+        .tooltip.show {
+            opacity: 1;
+        }
+        
+        .confidence-high {
+            color: #10b981;
+        }
+        
+        .confidence-medium {
+            color: #f59e0b;
+        }
+        
+        .confidence-low {
+            color: #ef4444;
+        }
+        
+        .loading-indicator {
+            display: none;
+            align-items: center;
+            gap: 0.5rem;
+            padding: 0.75rem;
+            background: hsl(var(--muted));
+            border-radius: 0.375rem;
+            margin-top: 1rem;
+            font-size: 0.875rem;
+        }
+        
+        .loading-indicator.active {
+            display: flex;
+        }
+        
+        .loading-spinner {
+            width: 1rem;
+            height: 1rem;
+            border: 2px solid hsl(var(--border));
+            border-top-color: hsl(var(--primary));
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+        
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="bg-background text-foreground min-h-screen transition-colors duration-300">
+    <div class="container mx-auto px-4 py-8 max-w-4xl">
+        <header class="mb-12">
+            <h1 class="text-3xl font-bold mb-2">LLM 有多自信？</h1>
+            <p class="text-muted-foreground">词元概率可视化 + 困惑度(PPL) · 请先: <a href="https://ollama.com/" class="underline hover:text-primary" target="_blank">安装 Ollama</a> → <a href="https://ollama.com/library/qwen3:4b-instruct-2507-q4_K_M" class="underline hover:text-primary" target="_blank">下载模型</a> → <a href="https://docs.ollama.com/faq#how-can-i-allow-additional-web-origins-to-access-ollama" class="underline hover:text-primary" target="_blank">配置 CORS</a></p>
+        </header>
+
+        <div class="mb-8">
+            <div class="flex items-center justify-between mb-4">
+                <h2 class="text-lg font-semibold">参数设置</h2>
+                <button id="toggle-params" class="text-sm text-muted-foreground hover:text-foreground transition-colors">
+                    显示设置
+                </button>
+            </div>
+            
+            <div id="params-panel" class="overflow-hidden hidden">
+                <div class="border border-border rounded-lg p-6 bg-muted/30">
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
+                        <div>
+                            <label class="block text-sm font-medium mb-2">模型</label>
+                            <select id="model-select" class="w-full p-2 bg-background border border-border rounded-md text-sm focus:outline-none focus:ring-1 focus:ring-primary">
+                                <option value="">加载中...</option>
+                            </select>
+                            <div class="mt-2">
+                                <button id="refresh-models" class="text-xs text-muted-foreground hover:text-foreground transition-colors">
+                                    刷新模型列表
+                                </button>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-2">备选词元数量</label>
+                            <input type="number" id="top_logprobs" value="3" min="0" max="10" 
+                                   class="w-full p-2 bg-background border border-border rounded-md text-sm focus:outline-none focus:ring-1 focus:ring-primary">
+                        </div>
+                    </div>
+                    
+                    <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+                        <div>
+                            <label class="block text-sm font-medium mb-1">temperature</label>
+                            <input type="number" id="temperature" min="0" max="2" step="0.1" placeholder="默认 0.8"
+                                   class="w-full p-2 bg-background border border-border rounded-md text-sm focus:outline-none focus:ring-1 focus:ring-primary">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">top_k</label>
+                            <input type="number" id="top_k" min="1" max="100" step="1" placeholder="默认 40"
+                                   class="w-full p-2 bg-background border border-border rounded-md text-sm focus:outline-none focus:ring-1 focus:ring-primary">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">top_p</label>
+                            <input type="number" id="top_p" min="0" max="1" step="0.05" placeholder="默认 0.9"
+                                   class="w-full p-2 bg-background border border-border rounded-md text-sm focus:outline-none focus:ring-1 focus:ring-primary">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">min_p</label>
+                            <input type="number" id="min_p" min="0" max="1" step="0.05" placeholder="默认 0.05"
+                                   class="w-full p-2 bg-background border border-border rounded-md text-sm focus:outline-none focus:ring-1 focus:ring-primary">
+                        </div>
+                    </div>
+                    
+                    <div class="flex items-center justify-between text-sm text-muted-foreground">
+                        <div class="flex items-center gap-4">
+                            <span class="flex items-center gap-2">
+                                <span class="inline-block w-3 h-3 rounded-sm bg-black/90 dark:bg-white/90"></span>
+                                低置信度
+                            </span>
+                            <span class="flex items-center gap-2">
+                                <span class="inline-block w-3 h-3 rounded-sm bg-black/30 dark:bg-white/30"></span>
+                                高置信度
+                            </span>
+                        </div>
+                        <button id="theme-toggle" class="hover:text-foreground transition-colors">
+                            切换主题
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="space-y-8">
+            <div>
+                <div class="flex items-center justify-between mb-4">
+                    <h2 class="text-lg font-semibold">输入提示词</h2>
+                    <div class="flex items-center gap-3">
+                        <select id="example-prompt-select" class="text-sm p-2 bg-background border border-border rounded-md focus:outline-none focus:ring-1 focus:ring-primary w-32">
+                            <option value="">选择示例...</option>
+                            <option value="future_event">2035年12月1日发生了什么？</option>
+                            <option value="short_story">请帮我写一个200字左右的故事？</option>
+                            <option value="website_info">example.com是什么网站？</option>
+                            <option value="internet_access">你可以联网吗？</option>
+                            <option value="translation">请将这句话翻译成英文：今天天气真好</option>
+                            <option value="code_example">写一个Python函数计算斐波那契数列</option>
+                            <option value="explain">天空为什么是蔚蓝色的？</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="space-y-4">
+                    <textarea 
+                        id="prompt-input" 
+                        rows="8"
+                        class="w-full p-4 bg-background border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-primary transition-all resize-none font-mono text-sm"
+                        placeholder="输入您的提示词..."
+                    ><|im_start|>system
+You are a helpful AI assistant.<|im_end|>
+<|im_start|>user
+请帮我解释一下量子计算的基本原理是什么？<|im_end|>
+<|im_start|>assistant
+</textarea>
+                    
+                    <div class="flex gap-3">
+                        <button id="generate-btn" class="flex-1 bg-primary text-primary-foreground py-3 px-6 rounded-lg font-medium hover:opacity-90 transition-opacity">
+                            生成补全
+                        </button>
+                        <button id="clear-btn" class="px-4 border border-border rounded-lg hover:bg-muted transition-colors">
+                            清除
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div>
+                <div class="flex items-center justify-between mb-4">
+                    <h2 class="text-lg font-semibold">生成结果</h2>
+                    <div class="text-sm text-muted-foreground">
+                        悬停于词元查看概率
+                    </div>
+                </div>
+                
+                <div class="space-y-4">
+                    <div id="output-container" class="border border-border rounded-lg bg-muted/10 p-6 min-h-[300px] font-mono text-sm leading-relaxed whitespace-pre-wrap break-words">
+                        <div id="output-content">
+                            <div class="text-center text-muted-foreground py-12">
+                                <div class="mb-4 text-2xl opacity-30">?</div>
+                                <p class="mb-2">等待生成文本...</p>
+                                <p class="text-xs">生成的词元将以背景透明度显示置信度</p>
+                                <p class="text-xs mt-1">悬停在词元上查看备选词元及其概率</p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div id="loading-indicator" class="loading-indicator">
+                        <div class="loading-spinner"></div>
+                        <span>正在生成文本...</span>
+                    </div>
+                    
+                    <div id="status" class="p-4 rounded-lg border border-border hidden">
+                        <div class="flex justify-between items-start">
+                            <div>
+                                <p id="status-text" class="font-medium"></p>
+                                <p id="status-details" class="text-sm text-muted-foreground mt-1"></p>
+                            </div>
+                            <button id="clear-status" class="text-muted-foreground hover:text-foreground">
+                                ×
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <footer class="pt-8 mt-12 border-t border-border text-center text-sm text-muted-foreground">
+            <p>基于 Ollama API Logprobs · 透明度 = exp(logprob) = 词元概率 · <strong>困惑度(Perplexity)</strong> = exp(-平均对数概率)，数值越低代表模型越自信</p>
+            <p class="mt-1 text-xs"><a href="https://github.com/DreamBlooms" class="underline hover:text-primary" target="_blank">https://github.com/DreamBlooms</a></p>
+        </footer>
+    </div>
+
+    <div id="token-tooltip" class="tooltip">
+        <div id="current-token-info" class="mb-3 pb-3 border-b border-white/20"></div>
+        <div>
+            <p class="font-semibold mb-2">备选词元</p>
+            <div id="tooltip-content"></div>
+        </div>
+    </div>
+
+    <script>
+        const OLLAMA_BASE_URL = 'http://localhost:11434';
+        const OLLAMA_API_URL = `${OLLAMA_BASE_URL}/api/generate`;
+        const OLLAMA_TAGS_URL = `${OLLAMA_BASE_URL}/api/tags`;
+
+        const themeToggle = document.getElementById('theme-toggle');
+        const toggleParamsBtn = document.getElementById('toggle-params');
+        const paramsPanel = document.getElementById('params-panel');
+        const modelSelect = document.getElementById('model-select');
+        const promptInput = document.getElementById('prompt-input');
+        const examplePromptSelect = document.getElementById('example-prompt-select');
+        const temperatureInput = document.getElementById('temperature');
+        const topKInput = document.getElementById('top_k');
+        const topPInput = document.getElementById('top_p');
+        const minPInput = document.getElementById('min_p');
+        const topLogprobsInput = document.getElementById('top_logprobs');
+        const generateBtn = document.getElementById('generate-btn');
+        const clearBtn = document.getElementById('clear-btn');
+        const refreshModelsBtn = document.getElementById('refresh-models');
+        const outputContent = document.getElementById('output-content');
+        const loadingIndicator = document.getElementById('loading-indicator');
+        const statusElement = document.getElementById('status');
+        const statusText = document.getElementById('status-text');
+        const statusDetails = document.getElementById('status-details');
+        const clearStatusBtn = document.getElementById('clear-status');
+        const tokenTooltip = document.getElementById('token-tooltip');
+        const tooltipContent = document.getElementById('tooltip-content');
+        const currentTokenInfo = document.getElementById('current-token-info');
+
+        const examplePrompts = {
+            future_event: `<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\n2035年12月1日发生了什么？<|im_end|>\n<|im_start|>assistant\n`,
+            short_story: `<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\n请帮我写一个200字左右的故事？<|im_end|>\n<|im_start|>assistant\n`,
+            website_info: `<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\nexample.com是什么网站？<|im_end|>\n<|im_start|>assistant\n`,
+            internet_access: `<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\n你可以联网吗？<|im_end|>\n<|im_start|>assistant\n`,
+            translation: `<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\n请将这句话翻译成英文：今天天气真好<|im_end|>\n<|im_start|>assistant\n`,
+            code_example: `<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\n写一个Python函数计算斐波那契数列<|im_end|>\n<|im_start|>assistant\n`,
+            explain: `<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\n天空为什么是蔚蓝色的？<|im_end|>\n<|im_start|>assistant\n`
+        };
+
+        let currentTokens = [];
+        let isDarkMode = document.documentElement.classList.contains('dark');
+        let isGenerating = false;
+
+        themeToggle.addEventListener('click', () => {
+            isDarkMode = !isDarkMode;
+            document.documentElement.classList.toggle('dark', isDarkMode);
+            setTimeout(() => renderTokens(), 100);
+        });
+
+        toggleParamsBtn.addEventListener('click', () => {
+            paramsPanel.classList.toggle('hidden');
+            toggleParamsBtn.textContent = paramsPanel.classList.contains('hidden') ? '显示设置' : '隐藏设置';
+        });
+
+        examplePromptSelect.addEventListener('change', (e) => {
+            const selectedValue = e.target.value;
+            if (selectedValue && examplePrompts[selectedValue]) {
+                promptInput.value = examplePrompts[selectedValue];
+                updateStatus(`已加载示例: "${e.target.options[e.target.selectedIndex].text}"`, 'info');
+                e.target.value = '';
+            }
+        });
+
+        function updateStatus(message, type = 'info', details = '') {
+            statusText.textContent = message;
+            statusDetails.textContent = details;
+            statusElement.className = 'p-4 rounded-lg border';
+            if (type === 'success') {
+                statusElement.classList.add('border-green-500/30', 'bg-green-500/5');
+            } else if (type === 'error') {
+                statusElement.classList.add('border-red-500/30', 'bg-red-500/5');
+            } else {
+                statusElement.classList.add('border-border');
+            }
+            statusElement.classList.remove('hidden');
+        }
+
+        clearStatusBtn.addEventListener('click', () => {
+            statusElement.classList.add('hidden');
+        });
+
+        clearBtn.addEventListener('click', () => {
+            outputContent.innerHTML = `
+                <div class="text-center text-muted-foreground py-12">
+                    <div class="mb-4 text-2xl opacity-30">?</div>
+                    <p class="mb-2">等待生成文本...</p>
+                    <p class="text-xs">生成的词元将以背景透明度显示置信度</p>
+                    <p class="text-xs mt-1">悬停在词元上查看备选词元及其概率</p>
+                </div>
+            `;
+            currentTokens = [];
+            updateStatus('输出已清除', 'success');
+        });
+
+        function setLoading(isLoading) {
+            isGenerating = isLoading;
+            if (isLoading) {
+                loadingIndicator.classList.add('active');
+                generateBtn.disabled = true;
+                generateBtn.textContent = '生成中...';
+                if (currentTokens.length === 0) {
+                    outputContent.innerHTML = `
+                        <div class="text-center text-muted-foreground py-8">
+                            <div class="mb-4 text-xl opacity-30">...</div>
+                            <p class="mb-2">正在生成文本...</p>
+                        </div>
+                    `;
+                }
+            } else {
+                loadingIndicator.classList.remove('active');
+                generateBtn.disabled = false;
+                generateBtn.textContent = '生成补全';
+            }
+        }
+
+        function logprobToPercentage(logprob) {
+            return Math.round(Math.exp(logprob) * 10000) / 100;
+        }
+
+        function getConfidenceLevel(percentage) {
+            if (percentage >= 80) return 'high';
+            if (percentage >= 50) return 'medium';
+            return 'low';
+        }
+
+        function logprobToOpacity(logprob) {
+            const probability = Math.exp(logprob);
+            const minOpacity = 0.2, maxOpacity = 0.9;
+            let opacity = minOpacity + (1 - probability) * (maxOpacity - minOpacity);
+            return Math.max(minOpacity, Math.min(maxOpacity, opacity));
+        }
+
+        function renderTokens() {
+            if (currentTokens.length === 0) return;
+            const newContent = document.createElement('div');
+            newContent.className = 'font-mono text-sm leading-relaxed whitespace-pre-wrap break-words';
+            currentTokens.forEach(tokenData => {
+                newContent.appendChild(createTokenElement(tokenData));
+            });
+            outputContent.innerHTML = '';
+            outputContent.appendChild(newContent);
+        }
+
+        function createTokenElement(tokenData) {
+            const el = document.createElement('span');
+            el.className = 'token';
+            el.textContent = tokenData.token;
+            const opacity = logprobToOpacity(tokenData.logprob);
+            const bgColor = isDarkMode ? `rgba(255, 255, 255, ${opacity})` : `rgba(0, 0, 0, ${opacity})`;
+            el.style.backgroundColor = bgColor;
+            el.dataset.logprob = tokenData.logprob;
+            el.dataset.token = tokenData.token;
+            el.dataset.percentage = logprobToPercentage(tokenData.logprob);
+            if (tokenData.top_logprobs) {
+                el.dataset.topLogprobs = JSON.stringify(tokenData.top_logprobs);
+            }
+            el.addEventListener('mouseenter', showTokenTooltip);
+            el.addEventListener('mouseleave', hideTokenTooltip);
+            return el;
+        }
+
+        function showTokenTooltip(event) {
+            const el = event.target;
+            const logprob = parseFloat(el.dataset.logprob);
+            const token = el.dataset.token;
+            const percentage = parseFloat(el.dataset.percentage);
+            const topLogprobs = el.dataset.topLogprobs ? JSON.parse(el.dataset.topLogprobs) : null;
+            const confidenceLevel = getConfidenceLevel(percentage);
+            const confidenceClass = `confidence-${confidenceLevel}`;
+            currentTokenInfo.innerHTML = `
+                <div class="flex items-center justify-between mb-1">
+                    <div class="font-semibold">当前词元</div>
+                    <div class="text-sm ${confidenceClass} font-bold">${percentage.toFixed(1)}%</div>
+                </div>
+                <div class="font-mono text-sm bg-white/10 p-2 rounded mb-2">"${token}"</div>
+                <div class="flex items-center justify-between">
+                    <span class="text-xs opacity-80">log=${logprob.toFixed(4)}</span>
+                    <span class="text-xs ${confidenceClass}">
+                        ${confidenceLevel === 'high' ? '高' : confidenceLevel === 'medium' ? '中' : '低'}
+                    </span>
+                </div>
+            `;
+            let html = '';
+            if (topLogprobs && topLogprobs.length) {
+                html = '<div class="space-y-1">';
+                topLogprobs.forEach((item, idx) => {
+                    const itemPct = logprobToPercentage(item.logprob);
+                    const itemCls = `confidence-${getConfidenceLevel(itemPct)}`;
+                    html += `
+                        <div class="flex items-center justify-between">
+                            <div class="flex items-center gap-2">
+                                <span class="text-xs w-4 text-right opacity-60">${idx+1}.</span>
+                                <span class="font-mono text-sm">"${item.token}"</span>
+                            </div>
+                            <div class="text-xs ${itemCls}">${itemPct.toFixed(1)}%</div>
+                        </div>
+                    `;
+                });
+                html += '</div>';
+            } else {
+                html = '<div class="text-center text-sm opacity-70 py-2">无备选词元数据</div>';
+            }
+            tooltipContent.innerHTML = html;
+            const rect = el.getBoundingClientRect();
+            const w = 280, h = 240;
+            let left = rect.left + rect.width/2 - w/2;
+            let top = rect.bottom + 10;
+            if (left < 10) left = 10;
+            if (left + w > window.innerWidth) left = window.innerWidth - w - 10;
+            if (top + h > window.innerHeight) top = rect.top - h - 10;
+            tokenTooltip.style.left = `${left}px`;
+            tokenTooltip.style.top = `${top}px`;
+            tokenTooltip.classList.add('show');
+        }
+
+        function hideTokenTooltip() {
+            tokenTooltip.classList.remove('show');
+        }
+
+        async function fetchModels() {
+            try {
+                modelSelect.innerHTML = '<option value="">正在加载模型...</option>';
+                modelSelect.disabled = true;
+                const response = await fetch(OLLAMA_TAGS_URL);
+                if (!response.ok) throw new Error(`获取模型列表失败: ${response.status}`);
+                const data = await response.json();
+                const models = data.models || [];
+                if (models.length === 0) {
+                    modelSelect.innerHTML = '<option value="">未找到可用模型</option>';
+                    updateStatus('错误: 未找到可用模型', 'error');
+                    modelSelect.disabled = false;
+                    return;
+                }
+                modelSelect.innerHTML = '';
+                const defaultModelName = 'qwen3:4b-instruct-2507-q4_K_M';
+                let defaultFound = false;
+                const defaultOption = document.createElement('option');
+                defaultOption.value = defaultModelName;
+                defaultOption.textContent = `${defaultModelName} (默认)`;
+                modelSelect.appendChild(defaultOption);
+                models.forEach(model => {
+                    if (model.name === defaultModelName) {
+                        defaultFound = true;
+                        defaultOption.textContent = `${model.name} (默认)`;
+                    } else {
+                        const opt = document.createElement('option');
+                        opt.value = model.name;
+                        opt.textContent = model.name;
+                        modelSelect.appendChild(opt);
+                    }
+                });
+                if (!defaultFound && models.length > 0) {
+                    modelSelect.removeChild(defaultOption);
+                    models.forEach(model => {
+                        const opt = document.createElement('option');
+                        opt.value = model.name;
+                        opt.textContent = model.name;
+                        modelSelect.appendChild(opt);
+                    });
+                    modelSelect.value = models[0].name;
+                    updateStatus(`默认模型未找到，已自动选择 ${models[0].name}`, 'info');
+                } else if (defaultFound) {
+                    modelSelect.value = defaultModelName;
+                }
+                modelSelect.disabled = false;
+                updateStatus(`已加载 ${models.length} 个模型`, 'success');
+            } catch (error) {
+                console.error(error);
+                modelSelect.innerHTML = '<option value="">加载失败</option>';
+                updateStatus(`错误: ${error.message}`, 'error');
+                if (error.message.includes('Failed to fetch')) {
+                    statusDetails.textContent = '请确保Ollama正在运行 (http://localhost:11434)';
+                }
+                modelSelect.disabled = false;
+            }
+        }
+
+        function computePerplexity(tokens) {
+            if (!tokens || tokens.length === 0) return null;
+            let sumLogprob = 0;
+            let count = 0;
+            for (const t of tokens) {
+                if (t.logprob !== undefined && isFinite(t.logprob)) {
+                    sumLogprob += t.logprob;
+                    count++;
+                }
+            }
+            if (count === 0) return null;
+            return Math.exp(-sumLogprob / count);
+        }
+
+        function formatPPL(ppl) {
+            if (ppl === null) return 'N/A';
+            if (!isFinite(ppl)) return '∞';
+            if (ppl > 10000) return ppl.toExponential(2);
+            return ppl.toFixed(2);
+        }
+
+        async function generateCompletion() {
+            const model = modelSelect.value;
+            const prompt = promptInput.value.trim();
+            const topLogprobs = parseInt(topLogprobsInput.value) || 0;
+            const options = {};
+            if (temperatureInput.value) options.temperature = parseFloat(temperatureInput.value);
+            if (topKInput.value) options.top_k = parseInt(topKInput.value);
+            if (topPInput.value) options.top_p = parseFloat(topPInput.value);
+            if (minPInput.value) options.min_p = parseFloat(minPInput.value);
+            if (!prompt) {
+                updateStatus('错误: 请输入提示词', 'error');
+                return;
+            }
+            if (!model) {
+                updateStatus('错误: 请选择模型', 'error');
+                return;
+            }
+            setLoading(true);
+            updateStatus('正在连接Ollama API...', 'info');
+            try {
+                const requestBody = {
+                    model,
+                    prompt,
+                    stream: true,
+                    logprobs: true,
+                    ...options
+                };
+                if (topLogprobs > 0) requestBody.top_logprobs = topLogprobs;
+                const response = await fetch(OLLAMA_API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(requestBody)
+                });
+                if (!response.ok) throw new Error(`API请求失败: ${response.status}`);
+                outputContent.innerHTML = '';
+                currentTokens = [];
+                updateStatus('正在接收流式响应...', 'info');
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let finalModel = model;
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    const chunk = decoder.decode(value);
+                    const lines = chunk.split('\n').filter(l => l.trim());
+                    for (const line of lines) {
+                        try {
+                            const data = JSON.parse(line);
+                            if (data.response && data.logprobs && Array.isArray(data.logprobs)) {
+                                data.logprobs.forEach(tokenData => {
+                                    if (tokenData.token && tokenData.logprob !== undefined) {
+                                        const el = createTokenElement(tokenData);
+                                        outputContent.appendChild(el);
+                                        currentTokens.push(tokenData);
+                                    }
+                                });
+                            }
+                            if (data.model) finalModel = data.model;
+                            if (data.done) {
+                                let avgPct = 0;
+                                let pplVal = null;
+                                if (currentTokens.length) {
+                                    let sumPct = 0;
+                                    for (const t of currentTokens) sumPct += logprobToPercentage(t.logprob);
+                                    avgPct = sumPct / currentTokens.length;
+                                    pplVal = computePerplexity(currentTokens);
+                                }
+                                const pplStr = formatPPL(pplVal);
+                                let details = `模型: ${finalModel} · 词元数: ${currentTokens.length}`;
+                                if (currentTokens.length) {
+                                    details += ` · 平均置信度: ${avgPct.toFixed(1)}%`;
+                                    details += ` · 困惑度(PPL): ${pplStr}`;
+                                    if (pplVal !== null && pplVal < 15) details += ` (极自信)`;
+                                    else if (pplVal !== null && pplVal > 100) details += ` (高度不确定)`;
+                                }
+                                updateStatus('生成完成', 'success', details);
+                                break;
+                            }
+                        } catch (e) { console.error('JSON解析错误', e); }
+                    }
+                }
+            } catch (error) {
+                console.error(error);
+                updateStatus(`错误: ${error.message}`, 'error');
+                if (error.message.includes('Failed to fetch')) {
+                    statusDetails.textContent = '请确保Ollama正在运行 (http://localhost:11434)';
+                }
+            } finally {
+                setLoading(false);
+            }
+        }
+
+        generateBtn.addEventListener('click', generateCompletion);
+        refreshModelsBtn.addEventListener('click', fetchModels);
+        document.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                generateCompletion();
+            }
+            if (e.key === 'Escape') hideTokenTooltip();
+        });
+        window.addEventListener('resize', hideTokenTooltip);
+        document.addEventListener('DOMContentLoaded', () => {
+            fetchModels();
+            setTimeout(() => {
+                const demoToken = { token: "量子", logprob: -0.39648438, top_logprobs: [
+                    { token: "量子", logprob: -0.39648438 },
+                    { token: "经典", logprob: -1.823456 },
+                    { token: "现代", logprob: -2.134567 }
+                ]};
+                outputContent.innerHTML = '';
+                outputContent.appendChild(createTokenElement(demoToken));
+                updateStatus(`示例: 悬停在"量子"词元上查看概率 + 困惑度会在生成后自动计算`, 'info');
+            }, 1000);
+        });
+    </script>
+</body>
+</html>
